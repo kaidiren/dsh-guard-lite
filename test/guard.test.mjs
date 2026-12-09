@@ -1,8 +1,11 @@
-// dsh-guard-lite 测试：用 fake Cordis context 驱动真实 guard，覆盖工作区边界判定。
+// dsh-guard-lite 测试：用 fake Cordis context 驱动真实 guard，覆盖广度判据。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { homedir } from 'node:os'
+import path from 'node:path'
 
 const engineUrl = new URL('../lib/index.js', import.meta.url).href
+const HOME = process.env.HOME || homedir()
 
 function makeRes() {
   return {
@@ -59,77 +62,96 @@ async function boot(options = {}) {
   return { guards, call, route }
 }
 
+const WORK = '/work/project'
+
 function agent(root) {
   return { session: { id: 's1', header: { cwd: root } } }
 }
 
-function exec(name, args, root) {
+function exec(name, args, root = WORK) {
   return { name, arguments: args, agent: agent(root) }
 }
 
-test('workspace-internal grep command passes, outside scan blocked', async () => {
-  const app = await boot()
-  const guard = app.guards[0]
-  const inside = guard(exec('bash', { command: 'grep -rn foldSurface /work/project/src -n' }, '/work/project'))
-  assert.equal(inside, undefined, 'workspace path must pass: ' + JSON.stringify(inside))
-  const relInside = guard(exec('bash', { command: 'find . -name x' }, '/work/project'))
-  assert.equal(relInside, undefined)
-  const outside = guard(exec('bash', { command: 'grep -rn foldSurface /etc/passwd' }, '/work/project'))
-  assert.ok(outside && /outside-workspace/.test(outside.reason), 'outside scan must block: ' + JSON.stringify(outside))
+async function guardOf(options) {
+  const app = await boot(options)
+  return app.guards[0]
+}
+
+test('targeted single-file read of host source passes (regression: agent.ts)', async () => {
+  const guard = await guardOf()
+  const command = "grep -n 'completed\|toolUse\|stop\|endTurn' " + HOME + '/.nvm/versions/node/v26.13.1/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-agent-loop/src/agent.ts | head -60'
+  const denied = guard(exec('bash', { command }))
+  assert.equal(denied, undefined, 'a targeted file read must pass: ' + JSON.stringify(denied))
 })
 
-test('relative escape blocked, quoted path still checked', async () => {
-  const app = await boot()
-  const guard = app.guards[0]
-  const escape = guard(exec('bash', { command: 'find ../../etc -name passwd' }, '/work/project/src'))
-  assert.ok(escape && /denied/.test(escape.reason))
-  const quoted = guard(exec('bash', { command: 'find "/etc" -name x' }, '/work/project'))
-  assert.ok(quoted && /denied/.test(quoted.reason))
+test('scanning another project directory passes (owner decision)', async () => {
+  const guard = await guardOf()
+  const other = path.join(HOME, 'code', 'tick-stock-panel')
+  const denied = guard(exec('bash', { command: 'grep -rn TickFlow ' + other }))
+  assert.equal(denied, undefined, 'another project directory must pass: ' + JSON.stringify(denied))
 })
 
-test('grep/glob file tools: inside passes, outside blocked', async () => {
-  const app = await boot()
-  const guard = app.guards[0]
-  const inside = guard(exec('grep', { pattern: 'foldSurface', path: '/work/project/src' }, '/work/project'))
-  assert.equal(inside, undefined, 'grep tool inside must pass: ' + JSON.stringify(inside))
-  const outside = guard(exec('grep', { pattern: 'x', path: '/etc/passwd' }, '/work/project'))
-  assert.ok(outside && /outside-workspace/.test(outside.reason))
-  const globOutside = guard(exec('glob', { pattern: '*.js', path: '/Users/other/proj' }, '/work/project'))
-  assert.ok(globOutside && /outside-workspace/.test(globOutside.reason))
+test('workspace-internal paths pass, including absolute ones', async () => {
+  const guard = await guardOf()
+  assert.equal(guard(exec('bash', { command: 'grep -rn foldSurface ' + WORK + '/src' })), undefined)
+  assert.equal(guard(exec('bash', { command: 'find . -name x' })), undefined)
+  assert.equal(guard(exec('bash', { command: 'find ' + WORK + ' -name x' })), undefined)
 })
 
-test('bounded temp and dsh home reads pass for read-only scans; destructive rm outside blocked', async () => {
-  const app = await boot()
-  const guard = app.guards[0]
-  const tmp = guard(exec('bash', { command: 'find /tmp -maxdepth 1 -name x' }, '/work/project'))
-  assert.equal(tmp, undefined, 'read-only /tmp scan must pass')
-  const rmInside = guard(exec('bash', { command: 'rm -rf node_modules' }, '/work/project'))
-  assert.equal(rmInside, undefined, 'relative rm must pass')
-  const rmOutside = guard(exec('bash', { command: 'rm -rf /etc/x' }, '/work/project'))
-  assert.ok(rmOutside && /recursive delete/.test(rmOutside.reason))
+test('whole-disk and whole-system-dir scans are blocked', async () => {
+  const guard = await guardOf()
+  for (const command of ['find / -name x', 'find /etc -name passwd', 'grep -rn root: /etc', 'rg -l root /']) {
+    const denied = guard(exec('bash', { command }))
+    assert.ok(denied && /unbounded scan/.test(denied.reason), command + ' must be blocked: ' + JSON.stringify(denied))
+  }
 })
 
-test('current workspace root wins over stale header cwd via sandboxPolicy', async () => {
-  const app = await boot({ sandboxRoot: () => '/work/project', workingDirectory: () => '/stale-ignored' })
-  const guard = app.guards[0]
-  const inside = guard(exec('bash', { command: 'grep -rn foldSurface /work/project/src -n' }, '/stale/project'))
-  assert.equal(inside, undefined, 'sandboxPolicy root must win: ' + JSON.stringify(inside))
+test('a single system file is a bounded read and passes', async () => {
+  const guard = await guardOf()
+  assert.equal(guard(exec('bash', { command: 'grep root: /etc/passwd' })), undefined, 'a single file read is bounded')
 })
 
-test('falls back to header cwd when sandboxPolicy unavailable', async () => {
-  const app = await boot({ noSandboxPolicy: true })
-  const guard = app.guards[0]
-  const inside = guard(exec('bash', { command: 'find /work/src -name x' }, '/work'))
-  assert.equal(inside, undefined)
+test('grep/glob tools: breadth roots blocked, everything else passes', async () => {
+  const guard = await guardOf()
+  assert.ok(guard(exec('grep', { pattern: 'x', path: '/etc' })))
+  assert.ok(guard(exec('glob', { pattern: '*.js', path: '/etc' })))
+  assert.equal(guard(exec('grep', { pattern: 'x', path: '/etc/passwd' })), undefined, 'a single file is bounded')
+  assert.equal(guard(exec('grep', { pattern: 'foldSurface', path: WORK + '/src' })), undefined)
+  assert.equal(guard(exec('glob', { pattern: '*.js', path: path.join(HOME, 'code', 'other') })), undefined, 'another project dir passes')
 })
 
-test('transparent prefix and nested shell cannot hide outside scan', async () => {
-  const app = await boot()
-  const guard = app.guards[0]
-  const sudoFind = guard(exec('bash', { command: 'sudo find /etc -name passwd' }, '/work/project'))
-  assert.ok(sudoFind && /denied/.test(sudoFind.reason))
-  const nested = guard(exec('bash', { command: 'bash -c "find /etc -name passwd"' }, '/work/project'))
-  assert.ok(nested && /denied/.test(nested.reason))
+test('bounded temp dirs and dsh home pass, outer deletes stay blocked', async () => {
+  const guard = await guardOf()
+  assert.equal(guard(exec('bash', { command: 'find /tmp -maxdepth 1 -name x' })), undefined, '/tmp is bounded')
+  assert.equal(guard(exec('bash', { command: 'find ' + HOME + '/.dsh -maxdepth 2 -name x' })), undefined, 'dsh home is bounded')
+  assert.equal(guard(exec('bash', { command: 'rm -rf node_modules' })), undefined, 'relative rm passes')
+  assert.ok(guard(exec('bash', { command: 'rm -rf /etc/x' })), 'outer absolute rm blocked')
+  assert.ok(guard(exec('bash', { command: 'rm -rf ~/.dsh' })), 'deleting dsh home blocked')
+})
+
+test('wrappers and nested shells cannot hide a whole-disk scan', async () => {
+  const guard = await guardOf()
+  assert.ok(guard(exec('bash', { command: 'sudo find /etc -name passwd' })))
+  assert.ok(guard(exec('bash', { command: 'bash -c "find /etc -name passwd"' })))
+  assert.ok(guard(exec('bash', { command: 'cd /etc && find . -name passwd' })))
+  assert.ok(guard(exec('bash', { command: 'find ~ -name x' })), 'home root is a breadth root')
+})
+
+test('the workspace root itself is never a whole-disk scan', async () => {
+  const guard = await guardOf()
+  const asHome = guard(exec('bash', { command: 'find ' + HOME + ' -name x' }, HOME))
+  assert.equal(asHome, undefined, 'inside the workspace passes even for a breadth root path')
+})
+
+test('sandboxPolicy root wins over a stale header cwd', async () => {
+  const guard = await guardOf({ sandboxRoot: () => WORK })
+  const denied = guard(exec('bash', { command: 'grep -rn foldSurface ' + WORK + '/src' }, '/stale/project'))
+  assert.equal(denied, undefined, 'sandboxPolicy root must win: ' + JSON.stringify(denied))
+})
+
+test('falls back to header cwd when sandboxPolicy is unavailable', async () => {
+  const guard = await guardOf({ noSandboxPolicy: true })
+  assert.equal(guard(exec('bash', { command: 'find ' + WORK + '/src -name x' }, WORK)), undefined)
 })
 
 test('status and toggle routes work', async () => {
@@ -139,20 +161,18 @@ test('status and toggle routes work', async () => {
   assert.equal(before.status, 200)
   assert.equal(before.json.enabled, true)
   assert.equal(before.json.blocked, 0)
-  const blocked = guard(exec('bash', { command: 'grep -rn x /etc/passwd' }, '/work/project'))
-  assert.ok(blocked)
+  assert.ok(guard(exec('bash', { command: 'grep -rn x /etc' })))
   const after = await app.call('GET', '/api/guard-lite/status')
   assert.equal(after.json.blocked, 1)
   assert.equal(after.json.recent[0].tool, 'bash')
   const off = await app.call('POST', '/api/guard-lite/toggle', { enabled: false })
   assert.equal(off.json.enabled, false)
-  const passed = guard(exec('bash', { command: 'grep -rn x /etc/passwd' }, '/work/project'))
-  assert.equal(passed, undefined, 'guard disabled must pass everything')
+  assert.equal(guard(exec('bash', { command: 'grep -rn x /etc' })), undefined, 'disabled guard passes everything')
   const bad = await app.call('POST', '/api/guard-lite/toggle', { enabled: 'x' })
   assert.equal(bad.status, 400)
 })
 
-test('client bundle loads with lite ids', async () => {
+test('client bundle exposes the lite ids only', async () => {
   const fs = await import('node:fs/promises')
   const text = await fs.readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
   assert.match(text, /dsh-guard-lite/)

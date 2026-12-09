@@ -1,7 +1,7 @@
 {
   "name": "dsh-guard-lite",
   "version": "0.1.0",
-  "description": "极简工作区守卫：只拦工作区外的全局 find/grep/rg 与危险 rm，工作区内与有界临时目录放行",
+  "description": "极简守卫：只拦整机/整系统目录的全局扫描与工作区外的递归强删，定向读取与其他项目目录放行",
   "private": true,
   "type": "module",
   "main": "lib/index.js",
