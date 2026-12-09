@@ -1,0 +1,6 @@
+# dsh-guard-lite —— 极简工作区守卫
+# One dual-face package: this patch mounts the host guard (lib/index.js) and
+# the module scanner picks up the browser badge (lib/client.js) from the same row.
+- insert:
+    - id: guard-lite
+      name: dsh-guard-lite
