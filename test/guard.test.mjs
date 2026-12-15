@@ -26,17 +26,18 @@ function makeReq(method, url, body) {
 async function boot(options = {}) {
   const routes = []
   const guards = []
-  const webServer = { register: (route) => { routes.push(route); return () => {} } }
-  const tools = { guard: (fn) => { guards.push(fn); return () => {} } }
+  const effects = []
+  const counter = { resolves: 0 }
+  const webServer = { register: (route) => { routes.push(route); return () => { const at = routes.indexOf(route); if (at >= 0) routes.splice(at, 1) } } }
+  const tools = { guard: (fn) => { guards.push(fn); return () => { const at = guards.indexOf(fn); if (at >= 0) guards.splice(at, 1) } } }
   const ctx = {
     tools,
     get(name) {
       if (name === 'webServer') return webServer
       if (name === 'tools') return tools
-      if (name === 'connection') return { isAuthenticated: () => options.authenticated !== false }
       if (name === 'sandboxPolicy') {
         if (options.noSandboxPolicy) return undefined
-        return { resolve: (request) => { const session = request && request.session; const root = options.sandboxRoot ? options.sandboxRoot(session) : undefined; return { workspaceRoot: root ?? (session && session.header ? session.header.cwd : undefined) ?? process.cwd(), mode: 'workspace-write' } } }
+        return { resolve: (request) => { counter.resolves += 1; const session = request && request.session; const root = options.sandboxRoot ? options.sandboxRoot(session) : undefined; return { workspaceRoot: root ?? (session && session.header ? session.header.cwd : undefined) ?? process.cwd(), mode: 'workspace-write' } } }
       }
       if (name === 'workingDirectory') {
         return options.workingDirectory === undefined ? undefined : { get: (session) => options.workingDirectory(session) }
@@ -44,7 +45,7 @@ async function boot(options = {}) {
       return undefined
     },
     on() { return () => {} },
-    effect(fn) { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
+    effect(fn) { const dispose = fn(); const effectDispose = typeof dispose === 'function' ? dispose : () => {}; effects.push(effectDispose); return effectDispose },
     emit() {},
   }
   const mod = await import(engineUrl + '?v=' + Date.now() + Math.random())
@@ -52,14 +53,14 @@ async function boot(options = {}) {
   assert.equal(guards.length, 1, 'must register exactly one guard')
   const route = routes.find((r) => r.path === '/api/guard-lite')
   assert.ok(route !== undefined, 'must register /api/guard-lite prefix route')
-  async function call(method, url, body) {
+  async function call(method, url, body, peer = {}) {
     const res = makeRes()
-    await route.handler(makeReq(method, url, body === undefined ? undefined : JSON.stringify(body)), res)
+    await route.handler(makeReq(method, url, body === undefined ? undefined : JSON.stringify(body)), res, peer)
     let json
     try { json = JSON.parse(res.body) } catch (e) { json = undefined }
     return { status: res.statusCode, json }
   }
-  return { guards, call, route }
+  return { guards, call, route, routes, effects, counter }
 }
 
 const WORK = '/work/project'
@@ -178,5 +179,67 @@ test('client bundle exposes the lite ids only', async () => {
   assert.match(text, /dsh-guard-lite/)
   assert.match(text, /conversation\.input\.right/)
   assert.match(text, /settings\.section/)
+  assert.match(text, /const inject = \['slots'\]/)
   assert.doesNotMatch(text, /PermissionsSettingsPage/)
+})
+
+test('nested shells expose cd tracking and separators inside bash -c / eval', async () => {
+  const guard = await guardOf()
+  assert.ok(guard(exec('bash', { command: 'bash -c "cd /etc; find . -name passwd"' })))
+  assert.ok(guard(exec('bash', { command: "bash -c 'cd /etc && grep -rn x .'" })))
+  assert.ok(guard(exec('bash', { command: 'eval "cd /etc; find . -name passwd"' })))
+  assert.ok(guard(exec('bash', { command: 'bash -c "echo x | find /etc -name passwd"' })))
+  assert.ok(guard(exec('bash', { command: 'bash -c "grep \'a;b\' /etc"' })))
+  assert.equal(guard(exec('bash', { command: 'bash -c "grep -rn foldSurface /work/project/src"' })), undefined)
+})
+
+test('transparent prefixes with options and assignments cannot hide a scan', async () => {
+  const guard = await guardOf()
+  for (const command of ['env -i find /etc -name x', 'FOO=1 find /etc -name x', 'env FOO=1 find /etc -name x', 'sudo -u root find /etc -name x', 'sudo -i find /etc -name x', 'nice -n 10 find /etc -name x']) {
+    assert.ok(guard(exec('bash', { command })), command + ' must be blocked')
+  }
+  assert.equal(guard(exec('bash', { command: 'time grep -rn foldSurface /work/project/src' })), undefined)
+})
+
+test('scans defaulting to a breadth cwd are blocked; bounded cwd passes', async () => {
+  const guard = await guardOf()
+  assert.ok(guard(exec('bash', { command: 'cd /etc && grep -rn pattern' })))
+  assert.ok(guard(exec('bash', { command: 'cd /etc && find -name passwd' })))
+  assert.ok(guard(exec('bash', { command: 'cd /etc && grep --context 2 -rn pattern' })))
+  assert.equal(guard(exec('bash', { command: 'cd /tmp && grep -rn pattern' })), undefined)
+})
+
+test('cd without target, case variants and tilde-user resolve to breadth roots', async () => {
+  const guard = await guardOf()
+  assert.ok(guard(exec('bash', { command: 'cd; find . -name x' })))
+  assert.ok(guard(exec('bash', { command: 'find /ETC -name x' })))
+  assert.ok(guard(exec('bash', { command: 'find ~' + path.basename(HOME) + ' -name x' })))
+  assert.equal(guard(exec('bash', { command: 'find /etc/passwd -name x' })), undefined)
+})
+
+test('workspace root resolves only for guarded tools', async () => {
+  const app = await boot()
+  const guard = app.guards[0]
+  guard(exec('read', { path: WORK + '/src/a.ts' }))
+  guard(exec('run_code', { code: 'x' }))
+  assert.equal(app.counter.resolves, 0)
+  assert.ok(guard(exec('bash', { command: 'find / -name x' })))
+  assert.equal(app.counter.resolves, 1)
+})
+
+test('unloading effects removes the guard and the route (hot reload)', async () => {
+  const app = await boot()
+  assert.equal(app.guards.length, 1)
+  assert.equal(app.routes.length, 1)
+  for (const dispose of [...app.effects].reverse()) dispose()
+  assert.equal(app.guards.length, 0)
+  assert.equal(app.routes.length, 0)
+})
+
+test('routes require an admitted peer and cap the toggle body', async () => {
+  const app = await boot()
+  const anonymous = await app.call('GET', '/api/guard-lite/status', undefined, null)
+  assert.equal(anonymous.status, 401)
+  const big = await app.call('POST', '/api/guard-lite/toggle', { enabled: false, pad: 'x'.repeat(20000) })
+  assert.equal(big.status, 413)
 })
