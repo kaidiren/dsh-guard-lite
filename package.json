@@ -29,6 +29,5 @@
       "platform": "web"
     }
   },
-  "license": "MIT",
-  "engines": { "dsh": "^0.3.0-rc.2" }
+  "license": "MIT"
 }
